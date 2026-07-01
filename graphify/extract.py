@@ -4455,6 +4455,23 @@ def _extract_generic(
             return None  # empty string "" — no attribute name
         return _read_text(content, source), name_node
 
+    def _decorator_registrar_name(decorator_node):
+        """The bare callable name of a decorator that could be a REGISTRAR: ``@register``
+        (an identifier) or ``@command("run")`` (a call whose function is an identifier).
+        Returns ``None`` for an attribute decorator (``@app.route``, ``@functools.wraps``)
+        or any other form — those are out of scope and must not manufacture an edge.
+        """
+        expr = next((c for c in decorator_node.children if c.is_named), None)
+        if expr is None:
+            return None
+        if expr.type == "identifier":
+            return _read_text(expr, source)
+        if expr.type == "call":
+            fn = expr.child_by_field_name("function")
+            if fn is not None and fn.type == "identifier":
+                return _read_text(fn, source)
+        return None
+
     def _php_class_const_scope(n) -> str | None:
         scope = n.child_by_field_name("scope")
         if scope is None:
@@ -4982,6 +4999,32 @@ def _extract_generic(
                 if getattr_ref is not None:
                     ref_name, loc = getattr_ref
                     _emit_indirect_by_name(ref_name, loc, file_nid, "getattr")
+            elif n.type == "decorated_definition":
+                # Decorator registry (#1566 slice 4): `@register def handler` wires the
+                # decorated callable into the registrar's dispatch table, so the registrar
+                # holds a reference to it — emit registrar -> decorated (context
+                # "decorator"), the same holder->callback direction as the other shapes,
+                # so `affected(handler)` surfaces the registrar. Guards keep the fuzzy
+                # slice precise: only a BARE-NAME decorator (`@register` / `@command(...)`,
+                # never `@app.route`) resolving to a SAME-FILE callable def emits — an
+                # imported registrar or a non-callable name manufactures nothing. Scoped
+                # to module-level definitions; method decorators are a later refinement.
+                definition = n.child_by_field_name("definition")
+                name_node = (definition.child_by_field_name("name")
+                             if definition is not None else None)
+                if name_node is not None:
+                    decorated_name = _read_text(name_node, source)
+                    for dec in n.children:
+                        if dec.type != "decorator":
+                            continue
+                        registrar = _decorator_registrar_name(dec)
+                        if registrar is None:
+                            continue
+                        reg_nid = label_to_nid.get(registrar)
+                        if (reg_nid is None or reg_nid not in callable_def_nids
+                                or nid_to_sf.get(reg_nid, "") != str_path):
+                            continue  # same-file callable registrar only (no x-file defer)
+                        _emit_indirect_by_name(decorated_name, dec, reg_nid, "decorator")
             for c in n.children:
                 _scan_module_dispatch(c)
 
